@@ -1,0 +1,147 @@
+import pandas as pd
+
+from datetime import datetime, timedelta
+from services.alertas_service import crear_alerta_manual
+
+from config.settings import MAP
+from utils.helpers import safe_first
+
+from database.connection import get_conn
+
+from core.audit import registrar_cambio
+
+from utils.calendario import calcular_fecha_carga
+
+from utils.helpers import normalize_fecha
+
+def filtrar_por_anio(df, col_fecha, anio=2026):
+    # CORREGIDO: Añadido dayfirst=True para evitar la conversión americana al arrancar
+    df[col_fecha] = pd.to_datetime(df[col_fecha], dayfirst=True, errors="coerce")
+    return df[df[col_fecha].dt.year == anio]
+
+def generar_pedidos(df):
+    if df is None or df.empty:
+        return []
+
+    pedidos = []
+
+    pedido_col = f"col_{MAP['pedido']}"
+    df[pedido_col] = df[pedido_col].astype(str).str.strip()
+
+    # 🔥 filtrar basura una sola vez
+    df = df[
+        (df[pedido_col] != "")
+        & (df[pedido_col].str.lower() != "pedido")
+        & (df[pedido_col] != "nan")
+    ]
+
+    # 🔥 preparseo de fechas UNA SOLA VEZ (gran mejora de velocidad)
+    def fast_parse(col):
+        return df[col].apply(normalize_fecha)
+
+    df["_fecha_entrada"] = fast_parse(f"col_{MAP['fecha_entrada']}")
+    df["_fecha_calculada"] = fast_parse(f"col_{MAP['fecha_calculada']}")
+    df["_fecha_compromiso"] = fast_parse(f"col_{MAP['fecha_compromiso']}")
+    df["_fecha_requerida"] = fast_parse(f"col_{MAP['fecha_requerida']}")
+
+
+    # =====================================================
+    # FILTRO: SOLO 2026 EN ADELANTE
+    # =====================================================
+    df = df[
+        df["_fecha_requerida"].notna()
+        & (df["_fecha_requerida"] >= pd.Timestamp("2026-01-01"))
+    ]
+
+    for pedido_id, grupo in df.groupby(pedido_col, sort=False):
+
+        pedido_id = str(pedido_id).strip()
+
+        if not pedido_id or pedido_id.lower() == "nan":
+            continue
+
+        lineas = []
+
+        records = grupo.to_dict("records")
+
+        for row in records:
+
+            fecha_compromiso_linea = row["_fecha_compromiso"]
+
+            fecha_carga_linea = calcular_fecha_carga(
+                fecha_compromiso_linea
+            )
+
+            lineas.append({
+                "linea": row[f"col_{MAP['linea']}"],
+                "posicion": row[f"col_{MAP['posicion']}"],
+                "cantidad": row[f"col_{MAP['cantidad']}"],
+                "maquina": row[f"col_{MAP['maquina']}"],
+                "carga": str(row.get(f"col_{MAP['carga']}", "")).strip().upper(),
+                "fecha_entrada": normalize_fecha(row["_fecha_entrada"]),
+                "fecha_calculada": normalize_fecha(row["_fecha_calculada"]),
+                "fecha_compromiso": normalize_fecha(fecha_compromiso_linea),
+                "fecha_carga": normalize_fecha(fecha_carga_linea)
+            })
+
+        fecha_cliente = grupo["_fecha_requerida"].dropna()
+        fecha_cliente = fecha_cliente.max() if not fecha_cliente.empty else None
+
+        fechas_compromiso = grupo["_fecha_compromiso"].dropna()
+        fecha_compromiso = fechas_compromiso.max() if not fechas_compromiso.empty else None
+
+        fechas_calculadas = grupo["_fecha_calculada"].dropna()
+        fecha_calculada = fechas_calculadas.max() if not fechas_calculadas.empty else None
+
+        fecha_carga = calcular_fecha_carga(
+            fecha_compromiso
+        )
+
+        pedidos.append({
+            "id": pedido_id,
+            "cliente": safe_first(grupo, f"col_{MAP['cliente']}"),
+            "referencia": safe_first(grupo, f"col_{MAP['referencia']}"),
+            "representante": safe_first(grupo, f"col_{MAP['representante']}"),
+            "carga": safe_first(grupo, f"col_{MAP['carga']}"),
+            "fecha_cliente": normalize_fecha(fecha_cliente),
+            "fecha_compromiso": normalize_fecha(fecha_compromiso),
+            "fecha_calculada": normalize_fecha(fecha_calculada),
+            "fecha_carga": normalize_fecha(fecha_carga),
+            "estado": "comercial",
+            "lineas": lineas,
+            "estado_expedicion": "sin_definir",
+            "ultima_actualizacion": datetime.now().replace(microsecond=0)
+        })
+
+    return pedidos
+
+
+
+def merge_pedidos(viejos, nuevos_pedidos):
+    mapa_viejos = {p["id"]: p for p in viejos}
+    resultado = []
+
+    for nuevo in nuevos_pedidos:
+        pedido_id = nuevo["id"]
+        viejo = mapa_viejos.get(pedido_id)
+
+        if viejo:
+            # Mantener datos existentes
+            nuevo["cambio_comercial"] = viejo.get("cambio_comercial", False)
+            nuevo["fecha_compromiso"] = viejo.get("fecha_compromiso", nuevo.get("fecha_compromiso"))
+            nuevo["fecha_carga"] = viejo.get("fecha_carga", nuevo.get("fecha_carga"))
+            
+            # AUDITORÍA: Registrar cambios sin disparar alertas aquí
+            if str(viejo.get("fecha_cliente")) != str(nuevo.get("fecha_cliente")):
+                registrar_cambio(pedido_id, "fecha_cliente", viejo.get("fecha_cliente"), nuevo.get("fecha_cliente"), "erp_update")
+            
+            if str(viejo.get("fecha_compromiso")) != str(nuevo.get("fecha_compromiso")):
+                registrar_cambio(pedido_id, "fecha_compromiso", viejo.get("fecha_compromiso"), nuevo.get("fecha_compromiso"), "erp_update")
+
+            # Cálculo de retraso
+            fc = pd.to_datetime(nuevo.get("fecha_cliente"), errors="coerce")
+            fcomp = pd.to_datetime(nuevo.get("fecha_compromiso"), errors="coerce")
+            nuevo["dias_retraso"] = (fcomp - fc).days if pd.notnull(fc) and pd.notnull(fcomp) else viejo.get("dias_retraso", 0)
+
+        resultado.append(nuevo)
+    return resultado
